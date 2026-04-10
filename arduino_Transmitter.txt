@@ -1,0 +1,158 @@
+#include <Firebase_ESP_Client.h>
+#include <Wire.h>
+#include <Arduino.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <DHT.h>
+#include <WiFi.h>
+#include <IRremoteESP8266.h>
+#include <IRsend.h>
+
+// ================= WIFI / FIREBASE =================
+#define WIFI_SSID "realme 6i"
+#define WIFI_PASSWORD "12345678910"
+#define DATABASE_SECRET "YOUR_SECRET" // Ensure this is your Database Secret or API Key
+#define DATABASE_URL "https://iot-capstone-44337-default-rtdb.asia-southeast1.firebasedatabase.app"
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ================= OLED =================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ================= SENSORS =================
+#define DHTPIN 26
+#define DHTTYPE DHT11
+#define LED_PIN 27
+DHT dht(DHTPIN, DHTTYPE);
+
+// ================= IR =================
+#define IR_PIN 4
+IRsend irsend(IR_PIN);
+
+// ================= VARIABLES =================
+float minTemp = 20.0;
+float maxTemp = 30.0;
+unsigned long lastSend = 0;
+unsigned long lastIRCheck = 0;
+String lastProcessedCode = "";
+
+// ================= SEND IR HEX =================
+void sendIR(String hexCode) {
+  Serial.print("Attempting to send HEX: ");
+  Serial.println(hexCode);
+
+  // Converts the string HEX from Firebase to a format the IR library understands
+  uint64_t code = strtoull(hexCode.c_str(), NULL, 16);
+  
+  // Sending using NEC protocol (standard for most universal remotes like your QD-U02B+)
+  irsend.sendNEC(code, 32);
+  
+  Serial.println("IR Signal Blasted ✔");
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  dht.begin();
+  irsend.begin();
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED FAILED");
+    for (;;);
+  }
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWIFI CONNECTED");
+
+  config.signer.tokens.legacy_token = DATABASE_SECRET;
+  config.database_url = DATABASE_URL;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+}
+
+// ================= LOOP =================
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+  }
+
+  // ================= IR LISTENER =================
+  // Checks Firebase every 1 second for a new IR command from the website
+  if (millis() - lastIRCheck > 1000) {
+    lastIRCheck = millis();
+
+    if (Firebase.ready()) {
+      if (Firebase.RTDB.getString(&fbdo, "/Room_1/last_ir_code")) {
+        String currentCode = fbdo.stringData();
+
+        // Only fire if the code is NOT empty and NOT the one we just processed
+        if (currentCode != "" && currentCode != lastProcessedCode) {
+          Serial.println("MATCH FOUND: Executing IR Command...");
+          sendIR(currentCode);
+          lastProcessedCode = currentCode; 
+          
+          // Optional: Clear the code in Firebase so it doesn't repeat on reboot
+          // Firebase.RTDB.setString(&fbdo, "/Room_1/last_ir_code", "");
+        }
+      }
+    }
+  }
+
+  // ================= SENSOR & ALARM =================
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  bool alarm = (t < minTemp || t > maxTemp);
+  digitalWrite(LED_PIN, alarm ? HIGH : LOW);
+
+  // ================= OLED DISPLAY =================
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("PCC S.T.A.T.S - RM 1");
+
+  display.setTextSize(2);
+  display.setCursor(10, 25);
+  if (isnan(t)) {
+    display.print("SEN ERR");
+  } else {
+    display.print(t, 1);
+    display.print("C ");
+    display.print((int)h);
+    display.print("%");
+  }
+
+  if (alarm) {
+    display.setTextSize(1);
+    display.setCursor(40, 55);
+    display.print("!! ALARM !!");
+  }
+  display.display();
+
+  // ================= FIREBASE SYNC =================
+  if (millis() - lastSend > 10000) { // Sync every 10 seconds
+    lastSend = millis();
+
+    if (Firebase.ready()) {
+      FirebaseJson json;
+      json.add("temperature", t);
+      json.add("humidity", h);
+      json.add("status", alarm ? "ALARM" : "NORMAL");
+      
+      // Update the node without overwriting other fields (like 'ac' or 'specs')
+      Firebase.RTDB.updateNode(&fbdo, "/Room_1", &json);
+      Serial.println("Firebase Data Synced");
+    }
+  }
+
+  delay(100); 
+}

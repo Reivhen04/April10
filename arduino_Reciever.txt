@@ -1,0 +1,183 @@
+// ================= LIBRARIES =================
+#define RAW_BUFFER_LENGTH 1024   // IMPORTANT for AC signals
+
+#include <Firebase_ESP_Client.h>
+#include <Wire.h>
+#include <Arduino.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <DHT.h>
+#include <WiFi.h>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRutils.h>
+
+// ================= WIFI / FIREBASE =================
+#define WIFI_SSID "BA1D616R8"
+#define WIFI_PASSWORD "GM6AA4X8rm128!"
+#define DATABASE_SECRET "YOUR_SECRET" 
+#define DATABASE_URL "https://iot-capstone-44337-default-rtdb.asia-southeast1.firebasedatabase.app"
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ================= OLED =================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ================= SENSORS =================
+#define DHTPIN 26
+#define DHTTYPE DHT11
+#define LED_PIN 27
+DHT dht(DHTPIN, DHTTYPE);
+
+// ================= IR RECEIVER =================
+#define IR_RECV_PIN 15   // CHANGE if needed
+IRrecv irrecv(IR_RECV_PIN);
+decode_results results;
+
+// ================= VARIABLES =================
+float minTemp = 20.0;
+float maxTemp = 30.0;
+unsigned long lastSend = 0;
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_PIN, OUTPUT);
+  dht.begin();
+
+  // Start IR Receiver
+  irrecv.enableIRIn();
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED FAILED");
+    for (;;);
+  }
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWIFI CONNECTED");
+
+  config.signer.tokens.legacy_token = DATABASE_SECRET;
+  config.database_url = DATABASE_URL;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+}
+
+// ================= LOOP =================
+void loop() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+  }
+
+  // ================= IR RECEIVER (ACCURATE CAPTURE) =================
+  if (irrecv.decode(&results)) {
+
+    Serial.println("\n===== IR SIGNAL RECEIVED =====");
+
+    // Protocol type
+    Serial.print("Protocol: ");
+    Serial.println(typeToString(results.decode_type));
+
+    // HEX (not reliable for AC but still useful)
+    Serial.print("HEX: ");
+    Serial.println(resultToHexidecimal(&results));
+
+    // RAW DATA (MOST IMPORTANT FOR AC)
+    Serial.println("RAW DATA:");
+    Serial.println(resultToSourceCode(&results));
+
+    Serial.println("==============================");
+
+    // OPTIONAL: Send RAW to Firebase
+    if (Firebase.ready()) {
+      Firebase.RTDB.setString(&fbdo, "/Room_1/last_ir_raw", resultToSourceCode(&results));
+    }
+
+    irrecv.resume(); // Ready for next signal
+  }
+
+  // ================= SENSOR & ALARM =================
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+
+  bool alarm = (t < minTemp || t > maxTemp);
+  digitalWrite(LED_PIN, alarm ? HIGH : LOW);
+
+  // ================= OLED DISPLAY =================
+  display.clearDisplay();
+  display.fillScreen(SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+
+  display.setTextSize(1);
+  display.setCursor(5, 4);
+  display.print("PCC S.T.A.T.S - RM 1");
+
+  display.drawLine(0, 15, 128, 15, SSD1306_BLACK);
+
+  if (isnan(t) || isnan(h)) {
+    display.setTextSize(2);
+    display.setCursor(10, 25);
+    display.print("SEN ERR");
+  } else {
+    display.setTextSize(1);
+    display.setCursor(10, 22);
+    display.print("TEMP:");
+    display.setTextSize(2);
+    display.setCursor(10, 32);
+    display.print(t, 1);
+    display.print("C");
+
+    display.setTextSize(1);
+    display.setCursor(80, 22);
+    display.print("HUM:");
+    display.setTextSize(2);
+    display.setCursor(80, 32);
+    display.print((int)h);
+    display.print("%");
+  }
+
+  if (alarm) {
+    display.fillRect(0, 50, 128, 14, SSD1306_BLACK);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(25, 54);
+
+    if (t > maxTemp) display.print("ALERT: TOO HOT!");
+    else if (t < minTemp) display.print("ALERT: TOO COLD!");
+  } else {
+    display.setTextColor(SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setCursor(35, 54);
+    display.print("STATUS: OK");
+  }
+
+  display.display();
+
+  // ================= FIREBASE SYNC =================
+  if (millis() - lastSend > 10000) {
+    lastSend = millis();
+
+    if (Firebase.ready()) {
+      FirebaseJson json;
+      json.add("temperature", t);
+      json.add("humidity", h);
+      json.add("status", alarm ? "ALARM" : "NORMAL");
+
+      Firebase.RTDB.updateNode(&fbdo, "/Room_1", &json);
+      Serial.println("Firebase Data Synced");
+    }
+  }
+
+  delay(100);
+}
+
+
